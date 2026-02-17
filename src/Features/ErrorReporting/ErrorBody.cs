@@ -5,11 +5,10 @@ namespace Aptabase.Features.ErrorReporting;
 
 public class ErrorBody
 {
-    public string? AppId { get; set; }
-    public DateTime? Timestamp { get; set; }
     public string? ErrorMessage { get; set; }
     public string? ErrorType { get; set; }
     public string? StackTrace { get; set; }
+    public DateTime? Timestamp { get; set; }
     public string? Platform { get; set; }
     public string? OsName { get; set; }
     public string? OsVersion { get; set; }
@@ -19,21 +18,6 @@ public class ErrorBody
 
     public bool IsValid()
     {
-        if (string.IsNullOrWhiteSpace(AppId))
-            return false;
-
-        if (!Timestamp.HasValue)
-            return false;
-
-        // Check if timestamp is too far in the future (more than 10 minutes)
-        var now = DateTime.UtcNow;
-        if (Timestamp.Value > now.AddMinutes(10))
-            return false;
-
-        // Check if timestamp is too far in the past (more than 1 day)
-        if (Timestamp.Value < now.AddDays(-1))
-            return false;
-
         if (string.IsNullOrWhiteSpace(ErrorMessage))
             return false;
 
@@ -41,9 +25,6 @@ public class ErrorBody
             return false;
 
         // Validate string field lengths
-        if (AppId.Length > 20)
-            return false;
-
         if (ErrorMessage.Length > 5000)
             return false;
 
@@ -76,10 +57,10 @@ public class ErrorBody
 
     public void NormalizeTimestamp()
     {
-        if (!Timestamp.HasValue)
-            return;
-
         var now = DateTime.UtcNow;
+
+        if (!Timestamp.HasValue)
+            Timestamp = DateTime.UtcNow;
 
         // Clamp future timestamps to now
         if (Timestamp.Value > now)
