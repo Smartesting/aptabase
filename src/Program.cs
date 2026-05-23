@@ -205,7 +205,7 @@ public partial class Program
             ForwardedHeaders = ForwardedHeaders.XForwardedProto | ForwardedHeaders.XForwardedHost | ForwardedHeaders.XForwardedFor
         });
 
-        if (appEnv.IsProduction)
+        if (appEnv.IsProduction && Environment.GetEnvironmentVariable("DISABLE_HTTPS_FORCE") != "true")
         {
             app.Use(async (context, next) =>
             {
@@ -222,7 +222,7 @@ public partial class Program
         app.MapControllers();
         app.UseResponseCaching();
 
-        if (appEnv.IsProduction)
+        if (appEnv.IsProduction && Environment.GetEnvironmentVariable("DISABLE_HTTPS_FORCE") != "true")
         {
             app.UseHsts();
             app.MapFallbackToFile("index.html", new StaticFileOptions
