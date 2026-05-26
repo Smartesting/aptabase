@@ -2,20 +2,19 @@
 
 ## Baseline
 
-- Repository: `alevern/aptabase` (fork of `aptabase/aptabase`)
+- Repository: `Smartesting/aptabase` (fork of `aptabase/aptabase`), branch `tester-env-baseline`.
 - Baseline commit: `5a8936852a20c26267ffaefd3544f91e3ca94135`
 - Tester-env patch: Program.cs — HTTPS scheme-forcing and HSTS made conditional on `DISABLE_HTTPS_FORCE != "true"` env var. Without this, cookies are marked Secure (via `Request.Scheme = "https"`) and rejected by the browser over plain HTTP.
 
 ## Deploy
 
-From `tester-env` repo root (`deployment/aptabase/`):
+From the fork checkout root (`apps/aptabase/` when used as a tester-env submodule):
 
 ```bash
-cd deployment/aptabase
 ./tester-env deploy
 ```
 
-This builds the app from the submodule source via Docker Compose, starts Postgres 15 + ClickHouse 23.8, runs migrations, and creates the admin user via a JWT magic-link token.
+This builds the app from this checkout via Docker Compose (`docker-compose.tester-env.yml`), starts Postgres 15 + ClickHouse 23.8, runs migrations, and creates the admin user via a JWT magic-link token.
 
 **Environment:**
 
