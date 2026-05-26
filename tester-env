@@ -1,0 +1,541 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Aptabase - Tester Environment CLI
+# Usage: ./tester-env <command> [--run-id <id>] [--port <port>] [--source-dir <path>]
+# Commands: deploy, seed, verify, reset, stop, logs, status
+
+RUN_ID="default"
+PORT="8080"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Build context is the submodule itself; tester-env CLI is committed into
+# the fork alongside the source it builds.
+SOURCE_DIR="${SOURCE_DIR:-${SCRIPT_DIR}}"
+COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.tester-env.yml"
+
+ADMIN_EMAIL="admin@test.com"
+ADMIN_NAME="Test Admin"
+AUTH_SECRET="tester-env-aptabase-secret-key-2026"
+TTL_SECONDS="86400"
+TOKEN_TYPE="Register"
+
+SEED_APP_CART_ID="seed-cart-mobile-01"
+SEED_APP_OPS_ID="seed-ops-console-01"
+SEED_APP_CART_KEY="A-US-SEEDCART01"
+SEED_APP_OPS_KEY="A-US-SEEDOPS001"
+
+refresh_names() {
+    COMPOSE_PROJECT="tester-env-aptabase"
+    if [[ "${RUN_ID}" != "default" ]]; then
+        COMPOSE_PROJECT="${COMPOSE_PROJECT}-${RUN_ID}"
+    fi
+    # IMAGE_TAG set by scripts/rl-env to a content-addressed tag so identical
+    # (baseline, patch-set) combos share one image. Manual invocations get :dev.
+    IMAGE_NAME="${IMAGE_TAG:-tester-env-aptabase:dev}"
+
+    # Auto-generated compose names (project-service-N)
+    PG_CONTAINER="${COMPOSE_PROJECT}-postgres-1"
+    CH_CONTAINER="${COMPOSE_PROJECT}-clickhouse-1"
+    APP_CONTAINER="${COMPOSE_PROJECT}-app-1"
+}
+
+# Compose env vars for variable substitution in docker-compose.yml
+compose_env() {
+    echo "APP_PORT=${PORT}"
+    echo "BASE_URL=http://host.docker.internal:${PORT}"
+    echo "IMAGE_NAME=${IMAGE_NAME}"
+    echo "AUTH_SECRET=${AUTH_SECRET}"
+    echo "APTABASE_SOURCE_DIR=${SOURCE_DIR}"
+    echo "DISABLE_HTTPS_FORCE=true"
+}
+
+# Generate a JWT auth token using the known AUTH_SECRET
+# TOKEN_TYPE: "Register" (create account if missing + login) or "SignIn" (login only, user must exist)
+generate_auth_token() {
+    local name="${1:-$ADMIN_NAME}"
+    local email="${2:-$ADMIN_EMAIL}"
+    local ttype="${3:-$TOKEN_TYPE}"
+
+    AUTH_SECRET="$AUTH_SECRET" NAME="$name" EMAIL="$email" TTL="$TTL_SECONDS" TYPE="$ttype" node -e "
+const crypto = require('crypto');
+function b64url(str) { return Buffer.from(str).toString('base64url'); }
+const secret = process.env.AUTH_SECRET;
+const header = b64url(JSON.stringify({alg:'HS256',typ:'JWT'}));
+const now = Math.floor(Date.now()/1000);
+const ttl = parseInt(process.env.TTL, 10) || 86400;
+const type = process.env.TYPE || 'Register';
+const payload = b64url(JSON.stringify({type:type,name:process.env.NAME,email:process.env.EMAIL,nbf:now,exp:now+ttl,iat:now,iss:'aptabase-sh'}));
+const sig = crypto.createHmac('sha256', secret).update(header+'.'+payload).digest('base64url');
+console.log(header+'.'+payload+'.'+sig);
+"
+}
+
+wait_for_app() {
+    local max_attempts=60
+    local attempt=1
+    echo "==> Waiting for app to be ready..."
+    while [ $attempt -le $max_attempts ]; do
+        if curl -sf "http://localhost:${PORT}/healthz" >/dev/null 2>&1; then
+            echo "==> App is ready."
+            return 0
+        fi
+        sleep 2
+        attempt=$((attempt + 1))
+    done
+    echo "ERROR: App failed to start within timeout."
+    return 1
+}
+
+cmd_deploy() {
+    echo "==> Deploying Aptabase (run-id: ${RUN_ID}, port: ${PORT})"
+    echo "    Project: ${COMPOSE_PROJECT}"
+
+    # Start supporting services first
+    echo "==> Starting Postgres and ClickHouse..."
+    env $(compose_env) \
+        docker compose -f "${COMPOSE_FILE}" -p "${COMPOSE_PROJECT}" \
+        up -d --wait postgres clickhouse 2>&1 | grep -v "^$" || {
+        # --wait may fail on older docker compose versions; fall back to manual wait
+        env $(compose_env) \
+            docker compose -f "${COMPOSE_FILE}" -p "${COMPOSE_PROJECT}" \
+            up -d postgres clickhouse
+    }
+
+    # Wait for databases to be healthy
+    echo "==> Waiting for databases to be healthy..."
+    for i in $(seq 1 30); do
+        PG_STATUS=$(docker inspect "${PG_CONTAINER}" --format '{{.State.Health.Status}}' 2>/dev/null || echo "starting")
+        CH_STATUS=$(docker inspect "${CH_CONTAINER}" --format '{{.State.Health.Status}}' 2>/dev/null || echo "starting")
+        if [[ "$PG_STATUS" == "healthy" ]] && [[ "$CH_STATUS" == "healthy" ]]; then
+            echo "==> Databases are healthy."
+            break
+        fi
+        sleep 2
+    done
+
+    # Build and start the app
+    echo "==> Building and starting app..."
+    env $(compose_env) \
+        docker compose -f "${COMPOSE_FILE}" -p "${COMPOSE_PROJECT}" \
+        up -d --build app
+
+    wait_for_app || return 1
+
+    # Create admin user via magic link
+    echo "==> Creating admin user (${ADMIN_EMAIL})..."
+    local token
+    token=$(generate_auth_token "${ADMIN_NAME}" "${ADMIN_EMAIL}")
+    curl -sf -o /dev/null "http://localhost:${PORT}/api/_auth/continue?token=${token}"
+    echo "==> Admin user created."
+
+    echo "==> Deployment complete."
+    echo "    URL:           http://localhost:${PORT}"
+    echo "    Browser MCP:   http://host.docker.internal:${PORT}"
+    echo "    User:          ${ADMIN_EMAIL}"
+    echo "    Auth:          magic-link (no password)"
+    echo "    To authenticate in browser, run:"
+    echo "      ./tester-env login-link"
+}
+
+cmd_login_link() {
+    local token
+    token=$(generate_auth_token "${ADMIN_NAME}" "${ADMIN_EMAIL}")
+    local ttype="${TOKEN_TYPE}"
+    local ttl_h=$((TTL_SECONDS / 3600))
+    # First line is the URL (no prefix) for easy tooling/parsing
+    echo "http://host.docker.internal:${PORT}/api/_auth/continue?token=${token}"
+    echo "# type=${ttype} ttl=${TTL_SECONDS}s (${ttl_h}h) user=${ADMIN_EMAIL}"
+}
+
+cmd_seed() {
+    echo "==> Seeding deterministic Aptabase product analytics data..."
+
+    if ! curl -sf "http://localhost:${PORT}/healthz" >/dev/null 2>&1; then
+        echo "==> Seed FAILED: App is not responding. Run './tester-env deploy' first."
+        return 1
+    fi
+
+    local owner_id
+    owner_id=$(docker exec -i "${PG_CONTAINER}" psql -U aptabase -d aptabase -t -A -c "SELECT id FROM users WHERE email = '${ADMIN_EMAIL}' LIMIT 1;")
+    if [[ -z "${owner_id}" ]]; then
+        echo "==> Seed FAILED: admin user ${ADMIN_EMAIL} not found. Run './tester-env deploy' first."
+        return 1
+    fi
+
+    echo "==> Resetting existing seed rows..."
+    docker exec -i "${PG_CONTAINER}" psql -U aptabase -d aptabase >/dev/null <<SQL
+BEGIN;
+DELETE FROM app_requests WHERE app_id IN ('${SEED_APP_CART_ID}', '${SEED_APP_OPS_ID}', 'seed-staging-sandbox');
+DELETE FROM app_shares WHERE app_id IN ('${SEED_APP_CART_ID}', '${SEED_APP_OPS_ID}', 'seed-staging-sandbox');
+DELETE FROM feature_flags WHERE app_id IN ('${SEED_APP_CART_ID}', '${SEED_APP_OPS_ID}', 'seed-staging-sandbox');
+DELETE FROM app_salts WHERE app_id IN ('${SEED_APP_CART_ID}', '${SEED_APP_OPS_ID}', 'seed-staging-sandbox');
+DELETE FROM apps WHERE id IN ('${SEED_APP_CART_ID}', '${SEED_APP_OPS_ID}', 'seed-staging-sandbox');
+DELETE FROM cache;
+COMMIT;
+SQL
+
+    docker exec -i "${CH_CONTAINER}" clickhouse-client --user aptabase --password aptabase_pw --query \
+        "ALTER TABLE events DELETE WHERE app_id IN ('${SEED_APP_CART_ID}', '${SEED_APP_OPS_ID}', 'seed-staging-sandbox', '${SEED_APP_CART_ID}_DEBUG', '${SEED_APP_OPS_ID}_DEBUG', 'seed-staging-sandbox_DEBUG') SETTINGS mutations_sync = 1" >/dev/null
+
+    echo "==> Creating seeded apps, shares, and feature flags..."
+    docker exec -i "${PG_CONTAINER}" psql -U aptabase -d aptabase >/dev/null <<SQL
+BEGIN;
+INSERT INTO apps (id, owner_id, name, app_key, has_events, created_at, modified_at)
+VALUES
+  ('${SEED_APP_CART_ID}', '${owner_id}', 'SwiftCart Mobile', '${SEED_APP_CART_KEY}', true, '2026-05-01 09:00:00+00', '2026-05-20 12:00:00+00'),
+  ('${SEED_APP_OPS_ID}', '${owner_id}', 'HarborOps Console', '${SEED_APP_OPS_KEY}', true, '2026-05-02 10:00:00+00', '2026-05-21 12:00:00+00');
+
+INSERT INTO app_shares (app_id, email, created_at, modified_at)
+VALUES
+  ('${SEED_APP_CART_ID}', 'analyst@test.com', '2026-05-10 09:30:00+00', '2026-05-10 09:30:00+00'),
+  ('${SEED_APP_OPS_ID}', 'ops-lead@test.com', '2026-05-11 10:15:00+00', '2026-05-11 10:15:00+00');
+
+INSERT INTO feature_flags (id, app_id, key, value, environment, conditions, created_at, modified_at)
+VALUES
+  ('seed-flag-cart-01', '${SEED_APP_CART_ID}', 'express_checkout', 'true', 'production', '[]', '2026-05-15 08:00:00+00', '2026-05-15 08:00:00+00'),
+  ('seed-flag-ops-01', '${SEED_APP_OPS_ID}', 'incident_timeline', 'beta', 'production', '[]', '2026-05-15 08:30:00+00', '2026-05-15 08:30:00+00');
+COMMIT;
+SQL
+
+    echo "==> Inserting analytics events into ClickHouse..."
+    docker exec -i "${CH_CONTAINER}" clickhouse-client --user aptabase --password aptabase_pw --multiquery --multiline >/dev/null <<SQL
+INSERT INTO events (app_id, timestamp, event_name, user_id, session_id, os_name, os_version, device_model, locale, app_version, app_build_number, engine_name, engine_version, sdk_version, country_code, region_name, city, string_props, numeric_props, ttl)
+SELECT
+  '${SEED_APP_CART_ID}',
+  now() - toIntervalMinute(60 - number * 2),
+  ['session_started','product_viewed','add_to_cart','checkout_started','purchase_completed','session_started','product_viewed','add_to_cart','session_started','product_viewed','session_started','product_viewed','add_to_cart','checkout_started','purchase_completed','session_started','product_viewed','add_to_cart'][number + 1],
+  ['customer-aurora','customer-aurora','customer-aurora','customer-aurora','customer-aurora','customer-boreal','customer-boreal','customer-boreal','customer-cedar','customer-cedar','customer-delta','customer-delta','customer-delta','customer-delta','customer-delta','customer-elm','customer-elm','customer-elm'][number + 1],
+  ['cart-s001','cart-s001','cart-s001','cart-s001','cart-s001','cart-s002','cart-s002','cart-s002','cart-s003','cart-s003','cart-s004','cart-s004','cart-s004','cart-s004','cart-s004','cart-s005','cart-s005','cart-s005'][number + 1],
+  ['iOS','iOS','iOS','iOS','iOS','Android','Android','Android','iOS','iOS','Android','Android','Android','Android','Android','iOS','iOS','iOS'][number + 1],
+  if(number IN (0, 1, 2, 3, 4, 8, 9, 15, 16, 17), '17.5', '14'),
+  if(number IN (0, 1, 2, 3, 4, 8, 9, 15, 16, 17), 'iPhone 15', 'Pixel 8'),
+  ['en-US','en-US','en-US','en-US','en-US','en-CA','en-CA','en-CA','en-GB','en-GB','en-US','en-US','en-US','en-US','en-US','en-CA','en-CA','en-CA'][number + 1],
+  if(number IN (8, 9, 15, 16, 17), '3.3.1', '3.4.0'),
+  if(number IN (8, 9, 15, 16, 17), '331', '340'),
+  if(number IN (0, 1, 2, 3, 4, 8, 9, 15, 16, 17), 'WebKit', 'Chromium'),
+  if(number IN (0, 1, 2, 3, 4, 8, 9, 15, 16, 17), '617.1', '125'),
+  'aptabase-seed/1.0',
+  ['US','US','US','US','US','CA','CA','CA','GB','GB','US','US','US','US','US','CA','CA','CA'][number + 1],
+  ['California','California','California','California','California','Ontario','Ontario','Ontario','England','England','Texas','Texas','Texas','Texas','Texas','British Columbia','British Columbia','British Columbia'][number + 1],
+  ['San Francisco','San Francisco','San Francisco','San Francisco','San Francisco','Toronto','Toronto','Toronto','London','London','Austin','Austin','Austin','Austin','Austin','Vancouver','Vancouver','Vancouver'][number + 1],
+  '{"campaign":"spring-launch","screen":"Home","category":"Running Shoes"}',
+  if(number IN (2, 4, 7, 12, 14, 17), '{"cart_value":89.99}', '{}'),
+  now() + INTERVAL 5 YEAR
+FROM numbers(18);
+
+INSERT INTO events (app_id, timestamp, event_name, user_id, session_id, os_name, os_version, device_model, locale, app_version, app_build_number, engine_name, engine_version, sdk_version, country_code, region_name, city, string_props, numeric_props, ttl)
+SELECT
+  '${SEED_APP_OPS_ID}',
+  now() - toIntervalMinute(59 - number * 3),
+  ['session_started','dashboard_opened','incident_acknowledged','session_started','dashboard_opened','berth_assignment_saved','session_started','container_scanned','container_scanned','session_started','dashboard_opened','incident_acknowledged'][number + 1],
+  ['ops-admin','ops-admin','ops-admin','ops-planner','ops-planner','ops-planner','ops-mobile','ops-mobile','ops-mobile','ops-supervisor','ops-supervisor','ops-supervisor'][number + 1],
+  ['ops-s001','ops-s001','ops-s001','ops-s002','ops-s002','ops-s002','ops-s003','ops-s003','ops-s003','ops-s004','ops-s004','ops-s004'][number + 1],
+  ['Windows','Windows','Windows','macOS','macOS','macOS','Android','Android','Android','Windows','Windows','Windows'][number + 1],
+  ['11','11','11','14.5','14.5','14.5','14','14','14','11','11','11'][number + 1],
+  ['Surface Laptop','Surface Laptop','Surface Laptop','MacBook Pro','MacBook Pro','MacBook Pro','Zebra TC58','Zebra TC58','Zebra TC58','ThinkPad X1','ThinkPad X1','ThinkPad X1'][number + 1],
+  ['en-US','en-US','en-US','en-GB','en-GB','en-GB','en-US','en-US','en-US','en-CA','en-CA','en-CA'][number + 1],
+  if(number IN (6, 7, 8), '2.7.4', '2.8.0'),
+  if(number IN (6, 7, 8), '274', '280'),
+  if(number IN (3, 4, 5), 'WebKit', 'Chromium'),
+  if(number IN (3, 4, 5), '617.1', '125'),
+  'aptabase-seed/1.0',
+  ['US','US','US','GB','GB','GB','US','US','US','CA','CA','CA'][number + 1],
+  ['Virginia','Virginia','Virginia','England','England','England','Washington','Washington','Washington','British Columbia','British Columbia','British Columbia'][number + 1],
+  ['Ashburn','Ashburn','Ashburn','Liverpool','Liverpool','Liverpool','Seattle','Seattle','Seattle','Vancouver','Vancouver','Vancouver'][number + 1],
+  '{"workspace":"harbor-east","role":"dispatcher"}',
+  if(number = 5, '{"vessels":3}', '{}'),
+  now() + INTERVAL 5 YEAR
+FROM numbers(12);
+
+INSERT INTO events (app_id, timestamp, event_name, user_id, session_id, os_name, os_version, device_model, locale, app_version, app_build_number, engine_name, engine_version, sdk_version, country_code, region_name, city, string_props, numeric_props, ttl)
+SELECT concat(app_id, '_DEBUG'), timestamp, event_name, user_id, session_id, os_name, os_version, device_model, locale, app_version, app_build_number, engine_name, engine_version, sdk_version, country_code, region_name, city, string_props, numeric_props, ttl
+FROM events
+WHERE app_id IN ('${SEED_APP_CART_ID}', '${SEED_APP_OPS_ID}');
+SQL
+
+    echo "==> Seed complete."
+    echo "    Apps: SwiftCart Mobile (18 release + 18 debug events), HarborOps Console (12 release + 12 debug events)."
+    echo "    Stable app keys: ${SEED_APP_CART_KEY}, ${SEED_APP_OPS_KEY}."
+    echo "    Event timestamps are rolling within the last hour so the default Debug / Last 24 hours dashboard is populated."
+}
+
+cmd_verify() {
+    echo "==> Verifying Aptabase deployment and deterministic seed data..."
+
+    # Check health
+    if ! curl -sf "http://localhost:${PORT}/healthz" >/dev/null 2>&1; then
+        echo "==> Verification FAILED: App is not responding."
+        return 1
+    fi
+
+    # Check auth (BASE_URL is host.docker.internal, so redirect goes there)
+    local token
+    token=$(generate_auth_token "${ADMIN_NAME}" "${ADMIN_EMAIL}")
+    local redirect_url
+    redirect_url=$(curl -s -o /dev/null -w "%{redirect_url}" "http://localhost:${PORT}/api/_auth/continue?token=${token}")
+
+    # Redirect should end with / and not contain error (auth failure)
+    if [[ "$redirect_url" == *error* ]] || [[ "$redirect_url" != */ ]]; then
+        echo "==> Verification FAILED: Auth redirect got ${redirect_url} (expected redirect to /)."
+        return 1
+    fi
+
+    local app_summary
+    app_summary=$(docker exec -i "${PG_CONTAINER}" psql -U aptabase -d aptabase -t -A -F '|' -c "
+        SELECT name, app_key, has_events
+        FROM apps
+        WHERE id IN ('${SEED_APP_CART_ID}', '${SEED_APP_OPS_ID}')
+        ORDER BY name;")
+
+    local expected_apps="HarborOps Console|${SEED_APP_OPS_KEY}|t
+SwiftCart Mobile|${SEED_APP_CART_KEY}|t"
+
+    if [[ "${app_summary}" != "${expected_apps}" ]]; then
+        echo "==> Verification FAILED: seeded apps mismatch."
+        echo "Expected:"
+        echo "${expected_apps}"
+        echo "Actual:"
+        echo "${app_summary}"
+        return 1
+    fi
+
+    local event_summary
+    event_summary=$(docker exec -i "${CH_CONTAINER}" clickhouse-client --user aptabase --password aptabase_pw --query "
+        SELECT concat(app_id, '|', toString(count()), '|', toString(uniqExact(session_id)), '|', toString(uniqExact(user_id)))
+        FROM events
+        WHERE app_id IN ('${SEED_APP_CART_ID}', '${SEED_APP_OPS_ID}', '${SEED_APP_CART_ID}_DEBUG', '${SEED_APP_OPS_ID}_DEBUG')
+        GROUP BY app_id
+        ORDER BY app_id")
+
+    local expected_events="${SEED_APP_CART_ID}|18|5|5
+${SEED_APP_CART_ID}_DEBUG|18|5|5
+${SEED_APP_OPS_ID}|12|4|4
+${SEED_APP_OPS_ID}_DEBUG|12|4|4"
+
+    if [[ "${event_summary}" != "${expected_events}" ]]; then
+        echo "==> Verification FAILED: seeded event counts mismatch."
+        echo "Expected:"
+        printf '%b\n' "${expected_events}"
+        echo "Actual:"
+        printf '%b\n' "${event_summary}"
+        return 1
+    fi
+
+    local cookie_jar
+    cookie_jar=$(mktemp)
+    local signin_token
+    signin_token=$(generate_auth_token "${ADMIN_NAME}" "${ADMIN_EMAIL}" "SignIn")
+    curl -sf -c "${cookie_jar}" -o /dev/null "http://localhost:${PORT}/api/_auth/continue?token=${signin_token}"
+
+    local cart_metrics cart_top ops_metrics ops_top
+    cart_metrics=$(curl -sf -b "${cookie_jar}" "http://localhost:${PORT}/api/_stats/metrics?buildMode=debug&appId=${SEED_APP_CART_ID}")
+    cart_top=$(curl -sf -b "${cookie_jar}" "http://localhost:${PORT}/api/_stats/top-events?buildMode=debug&appId=${SEED_APP_CART_ID}")
+    ops_metrics=$(curl -sf -b "${cookie_jar}" "http://localhost:${PORT}/api/_stats/metrics?buildMode=debug&appId=${SEED_APP_OPS_ID}")
+    ops_top=$(curl -sf -b "${cookie_jar}" "http://localhost:${PORT}/api/_stats/top-events?buildMode=debug&appId=${SEED_APP_OPS_ID}")
+    rm -f "${cookie_jar}"
+
+    if [[ "${cart_metrics}" != *'"dailyUsers":5'* ]] || [[ "${cart_metrics}" != *'"sessions":5'* ]] || [[ "${cart_metrics}" != *'"events":18'* ]] || [[ "${cart_top}" != *'session_started'* ]] || [[ "${cart_top}" != *'purchase_completed'* ]]; then
+        echo "==> Verification FAILED: SwiftCart debug dashboard API is not populated."
+        echo "Metrics: ${cart_metrics}"
+        echo "Top events: ${cart_top}"
+        return 1
+    fi
+
+    if [[ "${ops_metrics}" != *'"dailyUsers":4'* ]] || [[ "${ops_metrics}" != *'"sessions":4'* ]] || [[ "${ops_metrics}" != *'"events":12'* ]] || [[ "${ops_top}" != *'dashboard_opened'* ]] || [[ "${ops_top}" != *'incident_acknowledged'* ]]; then
+        echo "==> Verification FAILED: HarborOps debug dashboard API is not populated."
+        echo "Metrics: ${ops_metrics}"
+        echo "Top events: ${ops_top}"
+        return 1
+    fi
+
+    echo "==> Verification passed: app, auth, seeded apps, ClickHouse rows, and dashboard stats API are stable."
+    echo "    Apps: HarborOps Console, SwiftCart Mobile."
+    echo "    Default Debug dashboard: SwiftCart Mobile=18 events/5 sessions/5 daily users; HarborOps Console=12 events/4 sessions/4 daily users."
+}
+
+cmd_reset() {
+    echo "==> Resetting environment (project: ${COMPOSE_PROJECT})..."
+    env $(compose_env) \
+        docker compose -f "${COMPOSE_FILE}" -p "${COMPOSE_PROJECT}" \
+        down -v 2>/dev/null || true
+    echo "==> Reset complete. Run 'deploy' to start fresh."
+}
+
+cmd_stop() {
+    echo "==> Stopping containers (project: ${COMPOSE_PROJECT})..."
+    env $(compose_env) \
+        docker compose -f "${COMPOSE_FILE}" -p "${COMPOSE_PROJECT}" \
+        down 2>/dev/null || true
+    echo "==> Stopped."
+}
+
+cmd_logs() {
+    env $(compose_env) \
+        docker compose -f "${COMPOSE_FILE}" -p "${COMPOSE_PROJECT}" \
+        logs -f app 2>/dev/null || echo "App container not running."
+}
+
+cmd_status() {
+    echo "=== Aptabase Status ==="
+    echo "Run ID:     ${RUN_ID}"
+    echo "Project:    ${COMPOSE_PROJECT}"
+    echo "Port:       ${PORT}"
+    echo ""
+
+    local running
+    running=$(docker ps --filter "name=${COMPOSE_PROJECT}" --format "{{.Names}}" 2>/dev/null || true)
+
+    if [ -n "$running" ]; then
+        echo "Status: RUNNING"
+        echo "URL:    http://localhost:${PORT}"
+        echo "User:   ${ADMIN_EMAIL}"
+        echo ""
+        docker ps --filter "name=${COMPOSE_PROJECT}" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null
+    else
+        echo "Status: NOT RUNNING"
+    fi
+}
+
+cmd_help() {
+    cat <<EOF
+Aptabase - Tester Environment CLI
+
+Usage: ./tester-env <command> [--run-id <id>] [--port <port>] [--source-dir <path>]
+
+Commands:
+  deploy       Start databases, build app, start app, create admin user
+  seed         Populate deterministic Aptabase product analytics data
+  verify       Health-check app, auth, seeded apps, and analytics counts
+  reset        Stop containers, remove containers and volumes
+  stop         Stop containers (preserves data)
+  logs         Tail app container logs
+  status       Show container status and URL
+  login-link   Generate a one-time magic link for admin login
+  help         Show this help message
+
+Options:
+  --run-id <id>     Isolate containers, images, and volumes for parallel runs.
+                    Uses distinct docker compose project and image names.
+                    Default: default
+  --port <port>     Host port to bind. App's internal port is always 8080.
+                    Default: 8080
+  --source-dir <p>  Path to aptabase source checkout.
+                    Default: ${SOURCE_DIR}
+  --ttl-seconds <n> JWT token lifetime in seconds (default: 86400 = 24h).
+                    Use shorter values for security, longer for slow CI/browser agents.
+  --signin           Use SignIn token type (login only, user must already exist).
+                    Default: Register (works for both new and existing users).
+
+Environment:
+  APTABASE_SOURCE_DIR   Override source directory
+
+Credentials:
+  Email: ${ADMIN_EMAIL}
+  Auth:  Magic-link only (no password). Enter email on login page, then
+         retrieve the link from container logs or run:
+           ./tester-env login-link
+
+Database (host ports vary by --run-id isolation):
+  Postgres:   localhost with user=aptabase, password=aptabase_pw, db=aptabase
+  ClickHouse: localhost with user=aptabase, password=aptabase_pw
+
+Reset path:
+  ./tester-env reset && ./tester-env deploy && ./tester-env seed && ./tester-env verify
+
+Parallel runs:
+  ./tester-env deploy --run-id run-001 --port 8081
+  ./tester-env deploy --run-id run-002 --port 8082
+  ./tester-env reset --run-id run-001
+  ./tester-env status --run-id run-001
+
+Caveats:
+  - No SMTP configured; emails are logged to container stdout.
+  - Magic-link tokens valid for 24 hours (86400s) by default. Use --ttl-seconds to override.
+  - ClickHouse is required for event ingestion and analytics.
+  - Built from editable source via the upstream Dockerfile.
+  - Browser MCP access via http://host.docker.internal:{port} (app binds 0.0.0.0).
+EOF
+}
+
+main() {
+    local cmd="${1:-help}"
+
+    for ((i=2; i<=$#; i++)); do
+        local arg="${!i}"
+        case "${arg}" in
+            --run-id)
+                local next=$((i+1))
+                if [[ ${next} -le $# ]]; then
+                    RUN_ID="${!next}"
+                    ((i++))
+                else
+                    echo "Error: --run-id requires a value"
+                    exit 1
+                fi
+                ;;
+            --port)
+                local next=$((i+1))
+                if [[ ${next} -le $# ]]; then
+                    PORT="${!next}"
+                    ((i++))
+                else
+                    echo "Error: --port requires a value"
+                    exit 1
+                fi
+                ;;
+            --source-dir)
+                local next=$((i+1))
+                if [[ ${next} -le $# ]]; then
+                    SOURCE_DIR="${!next}"
+                    ((i++))
+                else
+                    echo "Error: --source-dir requires a value"
+                    exit 1
+                fi
+                ;;
+            --ttl-seconds)
+                local next=$((i+1))
+                if [[ ${next} -le $# ]]; then
+                    TTL_SECONDS="${!next}"
+                    ((i++))
+                else
+                    echo "Error: --ttl-seconds requires a value"
+                    exit 1
+                fi
+                ;;
+            --signin)
+                TOKEN_TYPE="SignIn"
+                ;;
+            --help|-h)
+                cmd_help
+                exit 0
+                ;;
+            *)
+                echo "Unknown option: ${arg}"
+                cmd_help
+                exit 1
+                ;;
+        esac
+    done
+
+    refresh_names
+
+    case "${cmd}" in
+        deploy) cmd_deploy ;;
+        reset) cmd_reset ;;
+        stop) cmd_stop ;;
+        logs) cmd_logs ;;
+        status) cmd_status ;;
+        login-link) cmd_login_link ;;
+        seed) cmd_seed ;;
+        verify) cmd_verify ;;
+        help|--help|-h) cmd_help ;;
+        *)
+            echo "Unknown command: ${cmd}"
+            cmd_help
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

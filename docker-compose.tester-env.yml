@@ -1,0 +1,64 @@
+services:
+  postgres:
+    image: postgres:15
+    restart: "no"
+    environment:
+      POSTGRES_USER: aptabase
+      POSTGRES_PASSWORD: aptabase_pw
+      POSTGRES_DB: aptabase
+    expose:
+      - "5432"
+    volumes:
+      - aptabase-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aptabase -d aptabase"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:23.8.4.69
+    restart: "no"
+    environment:
+      CLICKHOUSE_USER: aptabase
+      CLICKHOUSE_PASSWORD: aptabase_pw
+      CLICKHOUSE_DB: aptabase
+    expose:
+      - "8123"
+    volumes:
+      - aptabase-chdata:/var/lib/clickhouse
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user aptabase --password aptabase_pw --query 'SELECT 1'"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      context: ${APTABASE_SOURCE_DIR:-/tmp/opencode/tester-env-prospects/aptabase}
+      dockerfile: Dockerfile
+    image: ${IMAGE_NAME:-tester-env-aptabase}:latest
+    restart: "no"
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://0.0.0.0:8080
+      DISABLE_HTTPS_FORCE: "true"
+      BASE_URL: ${BASE_URL:-http://host.docker.internal:8080}
+      DATABASE_URL: Server=postgres;Port=5432;User Id=aptabase;Password=aptabase_pw;Database=aptabase
+      CLICKHOUSE_URL: Host=clickhouse;Port=8123;Username=aptabase;Password=aptabase_pw
+      AUTH_SECRET: ${AUTH_SECRET:-tester-env-aptabase-secret-key-2026}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+
+volumes:
+  aptabase-pgdata:
+  aptabase-chdata:
