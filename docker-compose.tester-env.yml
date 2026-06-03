@@ -41,7 +41,7 @@ services:
     build:
       context: ${APTABASE_SOURCE_DIR:-/tmp/opencode/tester-env-prospects/aptabase}
       dockerfile: Dockerfile
-    image: ${IMAGE_NAME:-tester-env-aptabase}:latest
+    image: ${IMAGE_NAME:-tester-env-aptabase:latest}
     restart: "no"
     ports:
       - "${APP_PORT:-8080}:8080"
