@@ -225,27 +225,30 @@ public partial class Program
         if (appEnv.IsProduction && Environment.GetEnvironmentVariable("DISABLE_HTTPS_FORCE") != "true")
         {
             app.UseHsts();
-            app.MapFallbackToFile("index.html", new StaticFileOptions
-            {
-                OnPrepareResponse = ctx =>
-                {
-                    ctx.Context.Response.Headers.Append("Content-Security-Policy", "default-src 'self' 'unsafe-inline'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline' https://client.crisp.chat; script-src 'self' 'unsafe-inline' https://client.crisp.chat; font-src 'self' https://client.crisp.chat; connect-src 'self' https://raw.githubusercontent.com wss://client.relay.crisp.chat https://client.crisp.chat;");
-                    ctx.Context.Response.Headers.Append("X-Frame-Options", "DENY");
-                    ctx.Context.Response.Headers.Append("X-Content-Type-Options", "nosniff");
-                    ctx.Context.Response.Headers.Append("X-XSS-Protection", "1; mode=block");
-                    ctx.Context.Response.Headers.Append("Cache-Control", "no-store,no-cache");
-                }
-            });
-
-            app.UseStaticFiles(new StaticFileOptions
-            {
-                OnPrepareResponse = ctx =>
-                {
-                    if (ctx.Context.Request.Path.StartsWithSegments("/assets"))
-                        ctx.Context.Response.Headers.Append("Cache-Control", "public,max-age=31536000,immutable");
-                }
-            });
         }
+
+        // Static files and the SPA fallback must remain enabled when the
+        // tester environment disables HTTPS scheme forcing for HTTP access.
+        app.MapFallbackToFile("index.html", new StaticFileOptions
+        {
+            OnPrepareResponse = ctx =>
+            {
+                ctx.Context.Response.Headers.Append("Content-Security-Policy", "default-src 'self' 'unsafe-inline'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline' https://client.crisp.chat; script-src 'self' 'unsafe-inline' https://client.crisp.chat; font-src 'self' https://client.crisp.chat; connect-src 'self' https://raw.githubusercontent.com wss://client.relay.crisp.chat https://client.crisp.chat;");
+                ctx.Context.Response.Headers.Append("X-Frame-Options", "DENY");
+                ctx.Context.Response.Headers.Append("X-Content-Type-Options", "nosniff");
+                ctx.Context.Response.Headers.Append("X-XSS-Protection", "1; mode=block");
+                ctx.Context.Response.Headers.Append("Cache-Control", "no-store,no-cache");
+            }
+        });
+
+        app.UseStaticFiles(new StaticFileOptions
+        {
+            OnPrepareResponse = ctx =>
+            {
+                if (ctx.Context.Request.Path.StartsWithSegments("/assets"))
+                    ctx.Context.Response.Headers.Append("Cache-Control", "public,max-age=31536000,immutable");
+            }
+        });
 
         RunMigrations(app.Services);
 
