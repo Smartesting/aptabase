@@ -1,6 +1,6 @@
-import { requestSignInLink } from "@features/auth";
+import { requestSignInLink, isDevLoginEnabled } from "@features/auth";
 import { Page } from "@components/Page";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { DataResidency } from "./DataResidency";
 import { LegalNotice } from "./LegalNotice";
@@ -65,6 +65,11 @@ Component.displayName = "LoginPage";
 export function Component() {
   const [email, setEmail] = useState("");
   const [status, setStatus] = useState<FormStatus>("idle");
+  const [devLoginEnabled, setDevLoginEnabled] = useState(false);
+
+  useEffect(() => {
+    isDevLoginEnabled().then(setDevLoginEnabled);
+  }, []);
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -121,6 +126,12 @@ export function Component() {
               <StatusMessage status={status} />
             </p>
           </form>
+
+          {devLoginEnabled && (
+            <Button asChild variant="outline" className="mt-2">
+              <a href="/api/_auth/dev-login">Dev sign in as admin@test.com</a>
+            </Button>
+          )}
         </div>
         <LegalNotice operation="signin" />
         <RegionSwitch />

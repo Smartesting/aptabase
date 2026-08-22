@@ -37,3 +37,8 @@ export async function signOut(): Promise<void> {
   await api.fetch("POST", "/_auth/signout");
   location.href = "/auth";
 }
+
+export async function isDevLoginEnabled(): Promise<boolean> {
+  const [status] = await api.fetch("GET", "/_auth/dev-login/status");
+  return status === 200;
+}

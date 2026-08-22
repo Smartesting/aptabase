@@ -75,6 +75,10 @@ public class EnvSettings
     // Variable Name: OAUTH_GOOGLE_CLIENT_SECRET
     public string OAuthGoogleClientSecret { get; private set; } = "";
 
+    // Enables the tester-env dev login endpoint (browser-completable sign-in for automated testing)
+    // Variable Name: TESTER_ENV_DEV_LOGIN
+    public bool DevLoginEnabled { get; private set; }
+
     //  The following properties are derived from the other settings
     public bool IsManagedCloud => Region == "EU" || Region == "US";
     public bool IsBillingEnabled => IsManagedCloud || IsDevelopment;
@@ -116,6 +120,8 @@ public class EnvSettings
             OAuthGitHubClientSecret = Get("OAUTH_GITHUB_CLIENT_SECRET"),
             OAuthGoogleClientId = Get("OAUTH_GOOGLE_CLIENT_ID"),
             OAuthGoogleClientSecret = Get("OAUTH_GOOGLE_CLIENT_SECRET"),
+
+            DevLoginEnabled = Get("TESTER_ENV_DEV_LOGIN") == "true",
 
             // On the container, the etc directory is mounted at ./etc
             // But during development, it's at ../etc

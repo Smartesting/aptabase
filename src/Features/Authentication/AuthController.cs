@@ -109,6 +109,30 @@ public class AuthController : Controller
         return Redirect($"{_env.SelfBaseUrl}/auth");
     }
 
+    [HttpGet("/api/_auth/dev-login/status")]
+    public IActionResult DevLoginStatus()
+    {
+        if (!_env.DevLoginEnabled)
+            return NotFound();
+
+        return Ok(new { });
+    }
+
+    [HttpGet("/api/_auth/dev-login")]
+    public async Task<IActionResult> DevLogin(CancellationToken cancellationToken)
+    {
+        if (!_env.DevLoginEnabled)
+            return NotFound();
+
+        var user = await _authService.FindUserByEmailAsync("admin@test.com", cancellationToken);
+        if (user is null)
+            return NotFound();
+
+        await _authService.SignInAsync(user);
+
+        return Redirect($"{_env.SelfBaseUrl}/");
+    }
+
     [HttpGet("/api/_auth/continue")]
     public async Task<IActionResult> HandleMagicLink([FromQuery] string token, CancellationToken cancellationToken)
     {

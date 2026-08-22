@@ -53,6 +53,7 @@ services:
       DATABASE_URL: Server=postgres;Port=5432;User Id=aptabase;Password=aptabase_pw;Database=aptabase
       CLICKHOUSE_URL: Host=clickhouse;Port=8123;Username=aptabase;Password=aptabase_pw
       AUTH_SECRET: ${AUTH_SECRET:-tester-env-aptabase-secret-key-2026}
+      TESTER_ENV_DEV_LOGIN: "true"
     depends_on:
       postgres:
         condition: service_healthy
