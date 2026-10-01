@@ -19,10 +19,10 @@ AUTH_SECRET="tester-env-aptabase-secret-key-2026"
 TTL_SECONDS="86400"
 TOKEN_TYPE="Register"
 
-SEED_APP_CART_ID="seed-cart-mobile-01"
-SEED_APP_OPS_ID="seed-ops-console-01"
-SEED_APP_CART_KEY="A-US-SEEDCART01"
-SEED_APP_OPS_KEY="A-US-SEEDOPS001"
+SEED_APP_CART_ID="swiftcart-mobile-01"
+SEED_APP_OPS_ID="harborops-console-01"
+SEED_APP_CART_KEY="A-SH-4829130571"
+SEED_APP_OPS_KEY="A-SH-6392748105"
 
 refresh_names() {
     COMPOSE_PROJECT="tester-env-aptabase"
@@ -308,10 +308,11 @@ SwiftCart Mobile|${SEED_APP_CART_KEY}|t"
         GROUP BY app_id
         ORDER BY app_id")
 
-    local expected_events="${SEED_APP_CART_ID}|18|5|5
-${SEED_APP_CART_ID}_DEBUG|18|5|5
-${SEED_APP_OPS_ID}|12|4|4
-${SEED_APP_OPS_ID}_DEBUG|12|4|4"
+    # ORDER BY app_id is alphabetical: harborops-console-01 sorts before swiftcart-mobile-01.
+    local expected_events="${SEED_APP_OPS_ID}|12|4|4
+${SEED_APP_OPS_ID}_DEBUG|12|4|4
+${SEED_APP_CART_ID}|18|5|5
+${SEED_APP_CART_ID}_DEBUG|18|5|5"
 
     if [[ "${event_summary}" != "${expected_events}" ]]; then
         echo "==> Verification FAILED: seeded event counts mismatch."

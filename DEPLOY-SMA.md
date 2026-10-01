@@ -44,8 +44,8 @@ Creates two apps with ClickHouse analytics events:
 
 | App | Key | Daily Users | Sessions | Events |
 |---|---|---|---|---|
-| SwiftCart Mobile | `A-US-SEEDCART01` | 5 | 5 | 18 (release) + 18 (debug) |
-| HarborOps Console | `A-US-SEEDOPS001` | 4 | 4 | 12 (release) + 12 (debug) |
+| SwiftCart Mobile | `A-SH-4829130571` | 5 | 5 | 18 (release) + 18 (debug) |
+| HarborOps Console | `A-SH-6392748105` | 4 | 4 | 12 (release) + 12 (debug) |
 
 Timestamps are rolling within the last hour so the default Debug / Last 24 hours dashboard populates immediately.
 
