@@ -21,7 +21,7 @@ This builds the app from this checkout via Docker Compose (`docker-compose.teste
 | Variable | Default | Notes |
 |---|---|---|
 | `APP_PORT` | `8080` | Host port |
-| `BASE_URL` | `http://host.docker.internal:8080` | Used for redirects |
+| `BASE_URL` | `http://<bridge-gateway>:8080` | Used for redirects; derived live from `docker network inspect bridge` (same origin ts-runner hands browsers), because executor-spawned browser containers cannot resolve `host.docker.internal`. Override with `TESTER_ENV_HOST_GATEWAY`. |
 | `DISABLE_HTTPS_FORCE` | `true` | Required for HTTP testing |
 | `AUTH_SECRET` | `tester-env-aptabase-secret-key-2026` | Must match token generation |
 | `APTABASE_SOURCE_DIR` | submodule path | Source directory for the build context |
@@ -72,10 +72,10 @@ Checks: health endpoint, auth redirect, seeded apps in Postgres, ClickHouse row 
 
 ## Browser Smoke
 
-1. Open `http://host.docker.internal:8080` in a browser.
+1. Open the Browser URL printed by deploy (`http://<bridge-gateway>:<port>`) in a browser.
 2. Enter `admin@test.com` on the login page and submit.
 3. Generate a magic link: `./tester-env login-link`
-4. Navigate to the generated URL. The browser redirects to the home dashboard.
+4. Navigate to the generated URL. The browser redirects to the home dashboard (absolute redirect stays on the same bridge-gateway origin).
 5. Verify: the home page shows "Welcome" header, sidebar with navigation, and a "New App" button.
 6. Create a smoke app via the "New App" flow. Confirm it appears in the Home apps list, Settings page, and sidebar.
 

@@ -33,16 +33,41 @@ refresh_names() {
     # (baseline, patch-set) combos share one image. Manual invocations get :dev.
     IMAGE_NAME="${IMAGE_TAG:-tester-env-aptabase:dev}"
 
+    # Browser-facing origin for absolute server redirects (BASE_URL).
+    # Executor-spawned browser containers (core local mode) cannot resolve
+    # host.docker.internal (no --add-host there); they reach host-published
+    # ports via the bridge gateway IP. ts-runner derives the same origin via
+    # hostGatewayIp() (docker network inspect bridge), so derive BASE_URL from
+    # that gateway + PORT to keep the auth Location in-browser.
+    BROWSER_HOST="$(browser_host)"
+
     # Auto-generated compose names (project-service-N)
     PG_CONTAINER="${COMPOSE_PROJECT}-postgres-1"
     CH_CONTAINER="${COMPOSE_PROJECT}-clickhouse-1"
     APP_CONTAINER="${COMPOSE_PROJECT}-app-1"
 }
 
+# Bridge gateway IP browsers use to reach host-published ports.
+# Explicit TESTER_ENV_HOST_GATEWAY wins (same knob ts-runner reads), then the
+# live bridge network gateway, then the conventional default.
+browser_host() {
+    if [[ -n "${TESTER_ENV_HOST_GATEWAY:-}" ]]; then
+        printf '%s' "${TESTER_ENV_HOST_GATEWAY}"
+        return 0
+    fi
+    local gw
+    gw="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || true)"
+    if [[ -n "${gw}" ]]; then
+        printf '%s' "${gw}"
+    else
+        printf '172.17.0.1'
+    fi
+}
+
 # Compose env vars for variable substitution in docker-compose.yml
 compose_env() {
     echo "APP_PORT=${PORT}"
-    echo "BASE_URL=http://host.docker.internal:${PORT}"
+    echo "BASE_URL=http://${BROWSER_HOST}:${PORT}"
     echo "IMAGE_NAME=${IMAGE_NAME}"
     echo "AUTH_SECRET=${AUTH_SECRET}"
     echo "APTABASE_SOURCE_DIR=${SOURCE_DIR}"
@@ -131,7 +156,7 @@ cmd_deploy() {
 
     echo "==> Deployment complete."
     echo "    URL:           http://localhost:${PORT}"
-    echo "    Browser MCP:   http://host.docker.internal:${PORT}"
+    echo "    Browser URL:   http://${BROWSER_HOST}:${PORT}"
     echo "    User:          ${ADMIN_EMAIL}"
     echo "    Auth:          magic-link (no password)"
     echo "    To authenticate in browser, run:"
@@ -144,7 +169,7 @@ cmd_login_link() {
     local ttype="${TOKEN_TYPE}"
     local ttl_h=$((TTL_SECONDS / 3600))
     # First line is the URL (no prefix) for easy tooling/parsing
-    echo "http://host.docker.internal:${PORT}/api/_auth/continue?token=${token}"
+    echo "http://${BROWSER_HOST}:${PORT}/api/_auth/continue?token=${token}"
     echo "# type=${ttype} ttl=${TTL_SECONDS}s (${ttl_h}h) user=${ADMIN_EMAIL}"
 }
 
@@ -269,7 +294,8 @@ cmd_verify() {
         return 1
     fi
 
-    # Check auth (BASE_URL is host.docker.internal, so redirect goes there)
+    # Check auth (BASE_URL is the bridge-gateway origin, so the absolute
+    # redirect must stay on that same in-browser origin)
     local token
     token=$(generate_auth_token "${ADMIN_NAME}" "${ADMIN_EMAIL}")
     local redirect_url
@@ -430,6 +456,9 @@ Options:
 
 Environment:
   APTABASE_SOURCE_DIR   Override source directory
+  TESTER_ENV_HOST_GATEWAY
+                        Override the browser-facing host used for BASE_URL
+                        (default: live bridge gateway, same as ts-runner)
 
 Credentials:
   Email: ${ADMIN_EMAIL}
@@ -455,7 +484,8 @@ Caveats:
   - Magic-link tokens valid for 24 hours (86400s) by default. Use --ttl-seconds to override.
   - ClickHouse is required for event ingestion and analytics.
   - Built from editable source via the upstream Dockerfile.
-  - Browser MCP access via http://host.docker.internal:{port} (app binds 0.0.0.0).
+  - Browser access via the bridge-gateway origin printed by deploy
+    (executor-spawned browsers cannot resolve host.docker.internal).
 EOF
 }
 
